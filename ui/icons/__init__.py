@@ -36,6 +36,56 @@ _FALLBACK_RGBA = (0x4F / 255.0, 0x8C / 255.0, 0xFF / 255.0, 1.0)
 _FALLBACK_SIZE = 32
 
 
+def _prepare_image_for_gpu(image: Any) -> None:
+    """Make ``image`` safe to hand to ``gpu.texture.from_image``.
+
+    Two things need to happen before the icon can be drawn in a
+    ``POST_PIXEL`` draw handler:
+
+    * The pixel data must actually be loaded from disk. Blender lazily
+      loads image data the first time the pixels are accessed; touching
+      ``image.size`` forces the load now so the GPU upload on the next
+      draw is the only work left.
+    * The image colour space must be ``'Non-Color'``. ``gpu.texture.from_image``
+      returns texels in scene-linear colour space; the 3D Viewport
+      framebuffer is sRGB-encoded, so an sRGB-tagged icon round-trips
+      through a linearise-then-encode that crushes the mid-tones and
+      makes the icon look noticeably darker than the source PNG. Tagging
+      the image as ``'Non-Color'`` skips the linearisation step and the
+      icon renders 1:1 with the source PNG bytes on Blender 4.0+.
+
+    Both steps are wrapped in their own try/except so a single failure
+    cannot derail the rest of icon loading; on failure the addon will
+    still draw, just possibly with a slight colour shift or a one-frame
+    flash of the procedural fallback.
+    """
+    try:
+        # Reading .size is the lightest way to force lazy load. Some
+        # builds expose .has_data only as a read-only property and
+        # don't auto-load on read.
+        _ = image.size[0], image.size[1]
+    except Exception as exc:  # noqa: BLE001 -- defensive guard
+        logger.debug(
+            "Launcher icon image lazy-load probe failed (%s: %s); "
+            "Blender will try again on first draw.",
+            type(exc).__name__,
+            exc,
+        )
+    try:
+        # ``colorspace_settings`` is only writable when image data is
+        # present, which is why this runs after the .size probe.
+        if image.colorspace_settings.name != "Non-Color":
+            image.colorspace_settings.name = "Non-Color"
+    except Exception as exc:  # noqa: BLE001 -- defensive guard
+        logger.debug(
+            "Could not set launcher icon colorspace to Non-Color "
+            "(%s: %s); the icon may render slightly darker than the "
+            "source PNG.",
+            type(exc).__name__,
+            exc,
+        )
+
+
 class LauncherIcon:
     """A Blender Image data-block plus the fallback tier that produced it.
 
@@ -73,6 +123,11 @@ class LauncherIcon:
             else:
                 try:
                     img = bpy.data.images.load(custom_path, check_existing=True)
+                    _prepare_image_for_gpu(img)
+                    logger.info(
+                        "Launcher icon loaded from custom path: %s",
+                        custom_path,
+                    )
                     return cls(img, source="custom")
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
@@ -86,6 +141,11 @@ class LauncherIcon:
         if os.path.isfile(BUILTIN_ICON_PATH):
             try:
                 img = bpy.data.images.load(BUILTIN_ICON_PATH, check_existing=True)
+                _prepare_image_for_gpu(img)
+                logger.info(
+                    "Launcher icon loaded from built-in: %s",
+                    BUILTIN_ICON_PATH,
+                )
                 return cls(img, source="builtin")
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -105,6 +165,7 @@ class LauncherIcon:
         # launcher button is never invisible.
         existing = bpy.data.images.get(_FALLBACK_IMAGE_NAME)
         if existing is not None:
+            _prepare_image_for_gpu(existing)
             return cls(existing, source="fallback")
 
         img = bpy.data.images.new(
@@ -117,6 +178,8 @@ class LauncherIcon:
         pixels = list(_FALLBACK_RGBA) * (_FALLBACK_SIZE * _FALLBACK_SIZE)
         img.pixels.foreach_set(pixels)
         img.update()
+        _prepare_image_for_gpu(img)
+        logger.info("Launcher icon: using procedural fallback graphic.")
         return cls(img, source="fallback")
 
 

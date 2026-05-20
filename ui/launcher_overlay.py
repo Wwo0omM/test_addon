@@ -294,8 +294,16 @@ def _draw_callback() -> None:
         accent_rgba = _hex_to_rgba(theme.accent, alpha=1.0)
 
         # Background quad (Requirements 1.4, 12.2 — theme-derived bg).
+        # The 0.95 background alpha and the icon PNG's per-pixel alpha
+        # both require ALPHA blending: the 3D Viewport leaves the blend
+        # state undefined between draw callbacks, so a previous draw
+        # could leave us with 'NONE' (translucency vanishes) or some
+        # additive mode (colours over-brighten). Set it explicitly and
+        # restore 'NONE' once everything launcher-related is drawn.
+        gpu.state.blend_set('ALPHA')
         shader = gpu.shader.from_builtin('UNIFORM_COLOR')
         _draw_filled_rect(shader, x, y, w, h, bg_rgba)
+        gpu.state.blend_set('NONE')
 
         # Icon: 4 px inset on every side so the background reads as a
         # frame around the icon. The icon is loaded once at
@@ -303,26 +311,51 @@ def _draw_callback() -> None:
         icon_drawn = False
         inset = 4
         if _icon is not None and getattr(_icon, "image", None) is not None:
+            # ``gpu.texture.from_image()`` is the Blender 4.x supported
+            # way to obtain a ``GPUTexture`` from a ``bpy.types.Image``
+            # (the ``bpy.types.Image.gpu_texture()`` method that older
+            # tutorials reference does not exist in 4.x and raises
+            # ``AttributeError``). Re-fetching every draw is cheap
+            # because the texture memory is shared with Blender's image
+            # cache. Wrapped in try/except because the call can still
+            # fail on a freshly-loaded image whose pixels are not yet
+            # uploaded to the GPU.
             try:
-                # ``gpu_texture()`` is the documented way to obtain a
-                # GPU-side texture from a ``bpy.types.Image``. It can
-                # fail on un-rendered or freshly-loaded images, hence
-                # the try/except.
-                texture = _icon.image.gpu_texture()
-                draw_texture_2d(
-                    texture,
-                    (x + inset, y + inset),
-                    w - 2 * inset,
-                    h - 2 * inset,
-                )
-                icon_drawn = True
-            except Exception as exc:  # noqa: BLE001 -- gpu_texture() may fail
+                texture = gpu.texture.from_image(_icon.image)
+            except Exception as exc:  # noqa: BLE001 -- GPU upload may fail
+                texture = None
                 logger.debug(
                     "Launcher icon GPU texture unavailable (%s: %s); "
                     "drawing accent fallback square.",
                     type(exc).__name__,
                     exc,
                 )
+            if texture is not None:
+                # PNG icons rely on per-pixel alpha for round corners
+                # and transparent padding. The 3D Viewport's default
+                # blend state is not guaranteed across redraws, so we
+                # explicitly set ALPHA blending for the icon draw and
+                # restore the default afterwards. Without this the
+                # transparent pixels render as either the previous draw
+                # call's leftover colour or solid black.
+                gpu.state.blend_set('ALPHA')
+                try:
+                    draw_texture_2d(
+                        texture,
+                        (x + inset, y + inset),
+                        w - 2 * inset,
+                        h - 2 * inset,
+                    )
+                    icon_drawn = True
+                except Exception as exc:  # noqa: BLE001 -- draw can fail
+                    logger.debug(
+                        "Launcher icon draw_texture_2d failed (%s: %s); "
+                        "drawing accent fallback square.",
+                        type(exc).__name__,
+                        exc,
+                    )
+                finally:
+                    gpu.state.blend_set('NONE')
 
         # Fallback: a solid accent-coloured square. Required so the
         # launcher button is never blank when the icon's GPU texture is
